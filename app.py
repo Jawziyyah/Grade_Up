@@ -2,8 +2,8 @@
 Grade Up - assessment platform for teachers and students (Streamlit + SQLite).
 
 Run:  pip install -r requirements.txt && streamlit run app.py
-Optional: set OPENAI_API_KEY / GEMINI_API_KEY / ANTHROPIC_API_KEY (or paste a key in the app) for AI-written questions
-and AI-written teaching suggestions. Without a key the built-in generator is used.
+Optional AI: the host sets OPENAI_API_KEY / GEMINI_API_KEY / ANTHROPIC_API_KEY as environment variables or in
+.streamlit/secrets.toml. Teachers never see or enter a key. Without one the built-in generator is used.
 """
 import difflib
 import hashlib
@@ -16,10 +16,12 @@ import re
 import secrets
 import sqlite3
 import time
+import smtplib
 import urllib.error
 import urllib.request
 from collections import Counter
 from datetime import datetime
+from email.message import EmailMessage
 from pathlib import Path
 
 import pandas as pd
@@ -29,7 +31,7 @@ import streamlit.components.v1 as components
 # Logo: drop logo.png / logo.jpg / logo.svg next to app.py and it is used automatically.
 LOGO = next((str(f) for n in ("logo.png", "logo.jpg", "logo.jpeg", "logo.svg")
              if (f := Path(__file__).parent / n).exists()), None)
-_icon = "🎓"
+_icon = None
 _icon_file = Path(__file__).parent / "logo_icon.png"  # optional square emblem for the browser tab
 _src = str(_icon_file) if _icon_file.exists() else (LOGO if LOGO and not LOGO.endswith(".svg") else None)
 if _src:
@@ -51,6 +53,8 @@ ss = st.session_state
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS teachers(
   id INTEGER PRIMARY KEY, username TEXT UNIQUE, name TEXT, salt TEXT, pw_hash TEXT);
+CREATE TABLE IF NOT EXISTS password_resets(
+  email TEXT PRIMARY KEY, code_hash TEXT, expires_at REAL, attempts INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS students(
   id INTEGER PRIMARY KEY, teacher_id INTEGER, name TEXT, code TEXT UNIQUE);
 CREATE TABLE IF NOT EXISTS assessments(
@@ -124,47 +128,78 @@ def fetch_df(sql, params=()):
 
 
 # --------------------------------------------------------------------------- #
-# Styling (educational palette: navy, blue, green, amber)
+# Styling (Grade Up brand palette)
 # --------------------------------------------------------------------------- #
 CSS = """
 <style>
-.stApp {background:linear-gradient(180deg,#0b0b0b 0%,#161616 100%);}
-h1,h2,h3,h4,h5 {color:#f9fafb !important;}
-.hero {border-bottom:4px solid #e5e7eb;padding:.2rem 0 .8rem 0;margin-bottom:1rem;}
+/* Grade Up brand: navy #0B2559, teal #00A896, amber #F5A623. Adapts to light and dark mode. */
+:root {--gu-heading:#0B2559;--gu-text:#4A5568;--gu-sub:#00A896;--gu-card:#FFFFFF;--gu-border:#E2E8F0;
+  --gu-metric:#F4F6F9;--gu-key-bg:#FEF3C7;--gu-key-text:#0B2559;--gu-tip:#E6F6F4;--gu-btn:#0B2559;
+  --gu-btn-text:#FFFFFF;--gu-btn-hover:#16397F;--gu-sidebar:#F4F6F9;--gu-logo-bg:transparent;}
+@media (prefers-color-scheme: dark) {:root:not([data-gu="light"]) {--gu-heading:#FFFFFF;--gu-text:#CBD5E1;--gu-sub:#00A896;--gu-card:#0B2559;--gu-border:rgba(203,213,225,.28);
+    --gu-metric:#0B2559;--gu-key-bg:#0B2559;--gu-key-text:#F5A623;--gu-tip:#0B2559;--gu-btn:#00A896;
+    --gu-btn-text:#0B2559;--gu-btn-hover:#12BFAB;--gu-sidebar:#0B2559;--gu-logo-bg:#FFFFFF;}}
+:root[data-gu="dark"] {--gu-heading:#FFFFFF;--gu-text:#CBD5E1;--gu-sub:#00A896;--gu-card:#0B2559;--gu-border:rgba(203,213,225,.28);
+    --gu-metric:#0B2559;--gu-key-bg:#0B2559;--gu-key-text:#F5A623;--gu-tip:#0B2559;--gu-btn:#00A896;
+    --gu-btn-text:#0B2559;--gu-btn-hover:#12BFAB;--gu-sidebar:#0B2559;--gu-logo-bg:#FFFFFF;}
+h1,h2,h3,h4,h5 {color:var(--gu-heading) !important;}
+.hero {border-bottom:4px solid #F5A623;padding:.2rem 0 .8rem 0;margin-bottom:1rem;}
 .hero h1 {margin:0;font-size:2.2rem;}
-.hero p {margin:.2rem 0 0 0;color:#9ca3af;font-weight:600;font-size:1.05rem;}
-[data-testid="stImage"] img, img[data-testid="stLogo"] {background:#fff;border-radius:12px;padding:8px 12px;}
+.hero p {margin:.2rem 0 0 0;color:var(--gu-sub);font-weight:700;font-size:1.05rem;}
+[data-testid="stImage"] img, img[data-testid="stLogo"] {background:var(--gu-logo-bg);border-radius:12px;padding:6px 10px;}
 div.stButton>button, div.stFormSubmitButton>button, div.stDownloadButton>button {
-  background:#374151;color:#fff;border:1px solid #4b5563;border-radius:10px;font-weight:600;
+  background:var(--gu-btn);color:var(--gu-btn-text);border:0;border-radius:10px;font-weight:700;
   padding:.5rem 1.2rem;transition:all .15s;}
+div.stButton>button *, div.stFormSubmitButton>button *, div.stDownloadButton>button * {color:inherit !important;}
 div.stButton>button:hover, div.stFormSubmitButton>button:hover, div.stDownloadButton>button:hover {
-  background:#4b5563;color:#fff;border-color:#9ca3af;transform:translateY(-1px);}
+  background:var(--gu-btn-hover);color:var(--gu-btn-text);transform:translateY(-1px);box-shadow:0 4px 10px rgba(0,0,0,.25);}
 div.stButton>button[kind="primary"], div.stFormSubmitButton>button[kind="primary"] {
-  background:#e5e7eb;color:#111;border:0;}
-div.stButton>button[kind="primary"]:hover, div.stFormSubmitButton>button[kind="primary"]:hover {background:#fff;color:#000;}
-[data-testid="stSidebar"] {background:#111111;border-right:4px solid #374151;}
-[data-testid="stMetric"] {background:#1a1a1a;border-left:6px solid #9ca3af;border-radius:12px;padding:.7rem 1rem;}
-[data-testid="stMetricValue"] {color:#f9fafb;}
-.card {background:#1a1a1a;border-radius:14px;padding:.9rem 1.2rem;margin-bottom:.8rem;
-  border:1px solid #2b2b2b;border-top:4px solid #6b7280;}
-.keybox {background:#1a1a1a;border:2px dashed #9ca3af;border-radius:12px;padding:.6rem 1rem;
-  font-size:1.5rem;font-weight:800;letter-spacing:3px;color:#fff;text-align:center;}
-.timer {background:#e5e7eb;color:#111;border-radius:12px;padding:.45rem 1rem;font-size:1.5rem;
-  font-weight:800;text-align:center;border-bottom:4px solid #6b7280;}
-.timer.low {background:#111;color:#fff;border:3px solid #fff;animation:pulse 1s infinite;}
-@keyframes pulse {50% {opacity:.6;}}
+  background:#F5A623;color:#0B2559;}
+div.stButton>button[kind="primary"]:hover, div.stFormSubmitButton>button[kind="primary"]:hover {
+  background:#FFB93F;color:#0B2559;}
+[data-testid="stSidebar"] {background:var(--gu-sidebar);border-right:4px solid #00A896;}
+[data-testid="stMetric"] {background:var(--gu-metric);border:1px solid var(--gu-border);border-left:6px solid #00A896;
+  border-radius:12px;padding:.7rem 1rem;}
+[data-testid="stMetricValue"] {color:var(--gu-heading);}
+.card {background:var(--gu-card);color:var(--gu-text);border:1px solid var(--gu-border);border-top:4px solid #00A896;
+  border-radius:14px;padding:.9rem 1.2rem;margin-bottom:.8rem;}
+.keybox {background:var(--gu-key-bg);color:var(--gu-key-text);border:2px dashed #F5A623;border-radius:12px;
+  padding:.6rem 1rem;font-size:1.5rem;font-weight:800;letter-spacing:3px;text-align:center;}
+.timer {background:#0B2559;color:#FFFFFF;border:2px solid #00A896;border-bottom:4px solid #F5A623;
+  border-radius:12px;padding:.4rem 1rem;font-size:1.5rem;font-weight:800;text-align:center;}
+.timer.low {background:#F5A623;color:#0B2559;border-color:#0B2559;animation:pulse 1s infinite;}
+@keyframes pulse {50% {opacity:.65;}}
 .st-key-timerbar {position:sticky;top:3rem;z-index:50;}
-.tip {background:#1a1a1a;border-left:5px solid #9ca3af;border-radius:8px;padding:.5rem .9rem;margin:.4rem 0;}
+.tip {background:var(--gu-tip);color:var(--gu-text);border-left:5px solid #00A896;border-radius:8px;
+  padding:.5rem .9rem;margin:.4rem 0;}
 </style>
 """
 
+# Tells the CSS whether Streamlit is currently in light or dark mode (works with the Settings menu too).
+THEME_JS = """<script>
+(function(){
+  var D = window.parent.document;
+  function lum(c){var m=c.match(/[\\d.]+/g); if(!m||m.length<3) return null;
+    if(m.length>3 && parseFloat(m[3])===0) return null;
+    return (0.299*m[0]+0.587*m[1]+0.114*m[2])/255;}
+  function apply(){
+    var els=[D.querySelector('.stApp'),D.querySelector('[data-testid="stAppViewContainer"]'),D.body,D.documentElement];
+    var l=null;
+    for(var i=0;i<els.length&&l===null;i++){ if(els[i]) l=lum(getComputedStyle(els[i]).backgroundColor); }
+    if(l===null) l = window.parent.matchMedia('(prefers-color-scheme: dark)').matches ? 0 : 1;
+    D.documentElement.setAttribute('data-gu', l<0.5 ? 'dark' : 'light');
+  }
+  apply(); setInterval(apply, 700);
+})();
+</script>"""
 
-def hero(title="Grade Up ↑", sub="Teach smarter. Assess fairly. Grow every learner."):
+
+def hero(title="Grade Up", sub="Teach smarter. Assess fairly. Grow every learner."):
     if LOGO:  # the logo already contains the app name, so show it instead of the text title
         st.image(LOGO, width=380)
         st.markdown(f"<div class='hero'><p>{sub}</p></div>", unsafe_allow_html=True)
     else:
-        st.markdown(f"<div class='hero'><h1>🎓 {title}</h1><p>{sub}</p></div>", unsafe_allow_html=True)
+        st.markdown(f"<div class='hero'><h1>{title}</h1><p>{sub}</p></div>", unsafe_allow_html=True)
 
 
 # --------------------------------------------------------------------------- #
@@ -177,13 +212,13 @@ function send(type,extra){P.postMessage(Object.assign({isStreamlitMessage:true,t
 function overlay(reason){
   var old=D.getElementById("gu-overlay"); if(old) old.remove();
   var o=D.createElement("div"); o.id="gu-overlay";
-  o.style.cssText="position:fixed;inset:0;z-index:2147483647;background:rgba(17,17,17,.97);color:#fff;display:flex;flex-direction:column;align-items:center;justify-content:center;font-family:sans-serif;text-align:center;padding:24px";
-  var h=D.createElement("h1"); h.textContent="\u26A0\uFE0F Warning "+count+(maxW>0?" of "+maxW:"");
+  o.style.cssText="position:fixed;inset:0;z-index:2147483647;background:rgba(11,37,89,.97);color:#fff;display:flex;flex-direction:column;align-items:center;justify-content:center;font-family:sans-serif;text-align:center;padding:24px";
+  var h=D.createElement("h1"); h.textContent="Warning "+count+(maxW>0?" of "+maxW:"");
   var p=D.createElement("p"); p.style.cssText="font-size:20px;max-width:640px";
   var extra=""; if(maxW>0){extra=(count>=maxW)?" Your assessment is being submitted now.":" Your assessment will be submitted automatically after "+maxW+" warnings.";}
   p.textContent=reason+". Leaving the exam page is recorded and your teacher can see it."+extra;
   var b=D.createElement("button"); b.textContent="Return to exam";
-  b.style.cssText="margin-top:18px;padding:12px 28px;border:0;border-radius:10px;background:#e5e7eb;color:#111111;font-size:18px;font-weight:700;cursor:pointer";
+  b.style.cssText="margin-top:18px;padding:12px 28px;border:0;border-radius:10px;background:#F5A623;color:#0B2559;font-size:18px;font-weight:700;cursor:pointer";
   b.onclick=function(){o.remove();};
   o.appendChild(h);o.appendChild(p);o.appendChild(b);D.body.appendChild(o);
 }
@@ -238,17 +273,45 @@ def hash_pw(pw, salt_hex):
     return hashlib.pbkdf2_hmac("sha256", pw.encode(), bytes.fromhex(salt_hex), 120_000).hex()
 
 
-WORDS = ["LION", "TIGER", "PANDA", "EAGLE", "MANGO", "LEMON", "MAPLE", "RIVER", "CLOUD", "STAR",
-         "MOON", "SUN", "FROG", "OWL", "KIWI", "PEAR", "ROSE", "BLUE", "GOLD", "JADE", "FOX", "BEAR"]
+def _parse_code_format(fmt):
+    """Parse teacher format like 'Std001', 'STD-001', 'Std{n:03d}', or 'STU01'.
+    Returns (prefix, width, start_num).
+    """
+    s = (fmt or "").strip()
+    m_brace = re.fullmatch(r"([A-Za-z0-9_\-]+?)\{n(?::0?(\d+)d)?\}", s)
+    if m_brace:
+        prefix = m_brace.group(1)
+        width = int(m_brace.group(2)) if m_brace.group(2) else 3
+        return prefix, max(1, width), 1
+    m_trail = re.fullmatch(r"([A-Za-z0-9_\-]+?)(\d+)", s)
+    if m_trail:
+        prefix, digits = m_trail.group(1), m_trail.group(2)
+        return prefix, len(digits), max(1, int(digits))
+    prefix = re.sub(r"[^A-Za-z0-9_\-]", "", s) or "Std"
+    return prefix, 3, 1
 
 
-def new_student_code():
-    for attempt in range(200):
-        digits = random.randint(10, 99) if attempt < 100 else random.randint(100, 999)
-        code = f"{random.choice(WORDS)}{digits}"
-        if not fetch_one("SELECT 1 FROM students WHERE code=?", (code,)):
-            return code
-    return f"S{secrets.token_hex(3).upper()}"
+def _next_num_for_prefix(prefix, width, start_num):
+    existing = fetch("SELECT code FROM students")
+    pat = re.compile(rf"^{re.escape(prefix)}(\d+)$", re.IGNORECASE)
+    used_nums = set()
+    for r in existing:
+        m = pat.match((r["code"] or "").strip())
+        if m:
+            used_nums.add(int(m.group(1)))
+    n = start_num
+    while n in used_nums:
+        n += 1
+    return f"{prefix}{n:0{width}d}"
+
+
+def new_student_code(fmt="Std001"):
+    prefix, width, start_num = _parse_code_format(fmt)
+    candidate = _next_num_for_prefix(prefix, width, start_num)
+    while fetch_one("SELECT 1 FROM students WHERE UPPER(code)=UPPER(?)", (candidate,)):
+        start_num += 1
+        candidate = _next_num_for_prefix(prefix, width, start_num)
+    return candidate
 
 
 def new_exam_key(title):
@@ -382,21 +445,38 @@ def local_generate(text, n, types, difficulty, seed=None):
     return out
 
 
+# AI is configured by whoever hosts the app (environment variables or .streamlit/secrets.toml).
+# Teachers never see or type a key; they just tick "Use AI" when it is available.
 PROVIDERS = {
-    "Anthropic (Claude)": {"env": ["ANTHROPIC_API_KEY"], "model": os.environ.get("GRADEUP_MODEL", "claude-sonnet-5-5")},
-    "OpenAI": {"env": ["OPENAI_API_KEY"], "model": "gpt-4o-mini"},
-    "Google (Gemini)": {"env": ["GEMINI_API_KEY", "GOOGLE_API_KEY"], "model": "gemini-2.0-flash"},
+    "anthropic": {"keys": ["ANTHROPIC_API_KEY"], "model": "claude-sonnet-5-5"},
+    "openai": {"keys": ["OPENAI_API_KEY"], "model": "gpt-4o-mini"},
+    "gemini": {"keys": ["GEMINI_API_KEY", "GOOGLE_API_KEY"], "model": "gemini-2.0-flash"},
 }
 
 
-def ai_key():
-    prov = ss.get("ai_provider", "Anthropic (Claude)")
-    if ss.get("api_key"):
-        return ss["api_key"]
-    for e in PROVIDERS[prov]["env"]:
-        if os.environ.get(e):
-            return os.environ[e]
+def _cfg(name):
+    v = os.environ.get(name)
+    if v:
+        return v
+    try:
+        return st.secrets.get(name)
+    except Exception:  # noqa: BLE001  (no secrets file)
+        return None
+
+
+def ai_config():
+    """Return (provider, key, model) from server settings, or None. Never shown in the UI."""
+    want = (_cfg("GRADEUP_AI_PROVIDER") or "").strip().lower()
+    for prov in ([want] if want in PROVIDERS else list(PROVIDERS)):
+        for k in PROVIDERS[prov]["keys"]:
+            key = _cfg(k)
+            if key:
+                return prov, str(key), _cfg("GRADEUP_AI_MODEL") or PROVIDERS[prov]["model"]
     return None
+
+
+def ai_available():
+    return ai_config() is not None
 
 
 def _post(url, headers, body):
@@ -407,20 +487,19 @@ def _post(url, headers, body):
 
 
 def llm(prompt, system="", max_tokens=4000):
-    """Send a prompt to the selected provider (Anthropic, OpenAI or Google Gemini); returns text or None."""
-    key = ai_key()
-    if not key:
+    """Call the server-configured AI provider; returns text or None. Errors are logged, not shown."""
+    cfg = ai_config()
+    if not cfg:
         return None
-    prov = ss.get("ai_provider", "Anthropic (Claude)")
-    model = (ss.get("ai_model") or PROVIDERS[prov]["model"]).strip()
+    prov, key, model = cfg
     try:
-        if prov.startswith("Anthropic"):
+        if prov == "anthropic":
             d = _post("https://api.anthropic.com/v1/messages",
                       {"x-api-key": key, "anthropic-version": "2023-06-01"},
                       {"model": model, "max_tokens": max_tokens, "system": system,
                        "messages": [{"role": "user", "content": prompt}]})
             return "".join(b.get("text", "") for b in d.get("content", []))
-        if prov == "OpenAI":
+        if prov == "openai":
             d = _post("https://api.openai.com/v1/chat/completions", {"Authorization": f"Bearer {key}"},
                       {"model": model, "max_completion_tokens": max_tokens,
                        "messages": [{"role": "system", "content": system or "You are a helpful assistant."},
@@ -433,14 +512,10 @@ def llm(prompt, system="", max_tokens=4000):
                    "generationConfig": {"maxOutputTokens": max_tokens}})
         return "".join(x.get("text", "") for x in d["candidates"][0]["content"]["parts"])
     except urllib.error.HTTPError as e:
-        ss["ai_error"] = f"{prov} error {e.code}: {e.read().decode(errors='ignore')[:200]}"
+        print(f"[Grade Up] AI request failed ({prov}): HTTP {e.code}")  # server log only
     except Exception as e:  # noqa: BLE001
-        ss["ai_error"] = str(e)
+        print(f"[Grade Up] AI request failed ({prov}): {type(e).__name__}")
     return None
-
-
-def ai_available():
-    return bool(ai_key())
 
 
 def ai_generate(text, n, types, difficulty):
@@ -539,16 +614,76 @@ def load_questions(aid):
 # --------------------------------------------------------------------------- #
 # Landing / authentication
 # --------------------------------------------------------------------------- #
+EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+
+
+def send_reset_email(to, code):
+    """Email the reset code using SMTP settings from env/secrets. Returns True if an email was sent."""
+    host, user, pwd = _cfg("SMTP_HOST"), _cfg("SMTP_USER"), _cfg("SMTP_PASSWORD")
+    if not (host and user and pwd):
+        print(f"[Grade Up] SMTP not configured. Password reset code for {to}: {code}")  # server log only
+        return False
+    msg = EmailMessage()
+    msg["Subject"] = "Your Grade Up password reset code"
+    msg["From"] = _cfg("SMTP_FROM") or user
+    msg["To"] = to
+    msg.set_content(f"Your Grade Up password reset code is {code}.\n\nIt expires in 15 minutes. "
+                    "If you did not ask for this, you can ignore this email.")
+    try:
+        port = int(_cfg("SMTP_PORT") or 587)
+        if port == 465:
+            with smtplib.SMTP_SSL(host, port, timeout=20) as srv:
+                srv.login(user, pwd)
+                srv.send_message(msg)
+        else:
+            with smtplib.SMTP(host, port, timeout=20) as srv:
+                srv.starttls()
+                srv.login(user, pwd)
+                srv.send_message(msg)
+        return True
+    except Exception as e:  # noqa: BLE001
+        print(f"[Grade Up] Could not send reset email: {type(e).__name__}")
+        return False
+
+
+def _code_hash(email, code):
+    return hashlib.sha256(f"{email}:{code}".encode()).hexdigest()
+
+
+def request_password_reset(email):
+    """Create a 6-digit code (valid 15 min) if the email has an account. Returns True if email was sent."""
+    row = fetch_one("SELECT 1 FROM teachers WHERE username=?", (email,))
+    if not row:
+        return None  # unknown email: caller shows the same neutral message
+    code = f"{secrets.randbelow(1_000_000):06d}"
+    run("INSERT OR REPLACE INTO password_resets(email,code_hash,expires_at,attempts) VALUES(?,?,?,0)",
+        (email, _code_hash(email, code), time.time() + 15 * 60))
+    return send_reset_email(email, code)
+
+
+def confirm_password_reset(email, code, new_pw):
+    r = fetch_one("SELECT * FROM password_resets WHERE email=?", (email,))
+    if not r or r["expires_at"] < time.time() or r["attempts"] >= 5:
+        return False
+    if not secrets.compare_digest(r["code_hash"], _code_hash(email, code.strip())):
+        run("UPDATE password_resets SET attempts=attempts+1 WHERE email=?", (email,))
+        return False
+    salt = secrets.token_hex(16)
+    run("UPDATE teachers SET salt=?, pw_hash=? WHERE username=?", (salt, hash_pw(new_pw, salt), email))
+    run("DELETE FROM password_resets WHERE email=?", (email,))
+    return True
+
+
 def landing():
     hero()
-    t_teacher, t_student = st.tabs(["👩‍🏫  Teacher portal", "🎒  Student portal"])
+    t_teacher, t_student = st.tabs(["Teacher portal", "Student portal"])
 
     with t_teacher:
         c1, c2 = st.columns([1, 1], gap="large")
         with c1:
             st.subheader("Sign in")
             with st.form("t_login"):
-                u = st.text_input("Username")
+                u = st.text_input("Email", placeholder="you@school.com")
                 p = st.text_input("Password", type="password")
                 if st.form_submit_button("Sign in", use_container_width=True):
                     row = fetch_one("SELECT * FROM teachers WHERE username=?", (u.strip().lower(),))
@@ -556,23 +691,54 @@ def landing():
                         ss.role, ss.teacher = "teacher", row
                         st.rerun()
                     else:
-                        st.error("Wrong username or password.")
+                        st.error("Wrong email or password.")
+            # Shown only once email sending (SMTP) is set up in .streamlit/secrets.toml
+            if _cfg("SMTP_HOST") and _cfg("SMTP_USER") and _cfg("SMTP_PASSWORD"):
+                with st.expander("Forgot your password?"):
+                    st.caption("Step 1: we email you a 6-digit code (valid for 15 minutes).")
+                    with st.form("t_reset_request"):
+                        em = st.text_input("Your account email", key="reset_email_in")
+                        if st.form_submit_button("Send reset code", use_container_width=True):
+                            em = em.strip().lower()
+                            if not EMAIL_RE.match(em):
+                                st.error("Enter a valid email address.")
+                            else:
+                                sent = request_password_reset(em)
+                                if sent is False:
+                                    st.warning("Email sending is not set up on this server. Ask the administrator "
+                                               "for your reset code.")
+                                else:
+                                    st.success("If that email has an account, a reset code is on its way.")
+                    st.caption("Step 2: enter the code and choose a new password.")
+                    with st.form("t_reset_confirm"):
+                        em2 = st.text_input("Account email", key="reset_email_confirm")
+                        code = st.text_input("6-digit code")
+                        npw = st.text_input("New password (min 6 characters)", type="password")
+                        if st.form_submit_button("Reset password", use_container_width=True):
+                            if len(npw) < 6:
+                                st.error("Password needs 6+ characters.")
+                            elif confirm_password_reset(em2.strip().lower(), code, npw):
+                                st.success("Password changed. You can now sign in above.")
+                            else:
+                                st.error("That code is wrong or expired. Request a new one.")
         with c2:
             st.subheader("Create a teacher account")
             with st.form("t_signup"):
+                em = st.text_input("Email", placeholder="you@school.com")
                 n = st.text_input("Full name")
-                u = st.text_input("Choose a username")
-                p = st.text_input("Choose a password (min 6 characters)", type="password")
+                p = st.text_input("Password (min 6 characters)", type="password")
                 if st.form_submit_button("Create account", use_container_width=True):
-                    u = u.strip().lower()
-                    if not n.strip() or not u or len(p) < 6:
+                    em = em.strip().lower()
+                    if not EMAIL_RE.match(em):
+                        st.error("Enter a valid email address.")
+                    elif not n.strip() or len(p) < 6:
                         st.error("Fill every field; password needs 6+ characters.")
-                    elif fetch_one("SELECT 1 FROM teachers WHERE username=?", (u,)):
-                        st.error("That username is taken.")
+                    elif fetch_one("SELECT 1 FROM teachers WHERE username=?", (em,)):
+                        st.error("An account with that email already exists. Try signing in.")
                     else:
                         salt = secrets.token_hex(16)
                         tid = run("INSERT INTO teachers(username,name,salt,pw_hash) VALUES(?,?,?,?)",
-                                  (u, n.strip(), salt, hash_pw(p, salt)))
+                                  (em, n.strip(), salt, hash_pw(p, salt)))
                         ss.role, ss.teacher = "teacher", fetch_one("SELECT * FROM teachers WHERE id=?", (tid,))
                         st.rerun()
 
@@ -582,11 +748,11 @@ def landing():
             st.subheader("Enter your assessment")
             st.caption("Use the personal code your teacher gave you and the exam key for this assessment.")
             with st.form("s_login"):
-                code = st.text_input("Your student code", placeholder="e.g. LION42")
+                code = st.text_input("Your student code", placeholder="e.g. Std001")
                 key = st.text_input("Exam key", placeholder="e.g. MATH-7K3Q")
-                if st.form_submit_button("Enter assessment 🚀", use_container_width=True):
-                    stu = fetch_one("SELECT * FROM students WHERE code=?", (code.strip().upper(),))
-                    asm = fetch_one("SELECT * FROM assessments WHERE exam_key=?", (key.strip().upper(),))
+                if st.form_submit_button("Enter assessment ", use_container_width=True):
+                    stu = fetch_one("SELECT * FROM students WHERE UPPER(code)=UPPER(?)", (code.strip(),))
+                    asm = fetch_one("SELECT * FROM assessments WHERE UPPER(exam_key)=UPPER(?)", (key.strip(),))
                     if not stu or not asm:
                         st.error("Invalid student code or exam key.")
                     elif not fetch_one("SELECT 1 FROM enrollments WHERE assessment_id=? AND student_id=?",
@@ -608,16 +774,16 @@ def landing():
 def teacher_portal():
     t = ss.teacher
     with st.sidebar:
-        st.markdown(f"## 🎓 Grade Up\nWelcome, **{html.escape(t['name'])}**")
-        page = st.radio("Navigate", ["🏠 Dashboard", "📝 Create Assessment", "👥 Students",
-                                     "📚 My Assessments", "📊 Analytics"], label_visibility="collapsed")
+        st.markdown(f"## Grade Up\nWelcome, **{html.escape(t['name'])}**")
+        page = st.radio("Navigate", ["Dashboard", "Create Assessment", "Students",
+                                     "My Assessments", "Analytics"], label_visibility="collapsed")
         st.divider()
         if st.button("Sign out", use_container_width=True):
             ss.clear()
             st.rerun()
     hero(sub="Teacher portal")
-    {"🏠 Dashboard": page_dashboard, "📝 Create Assessment": page_create, "👥 Students": page_students,
-     "📚 My Assessments": page_manage, "📊 Analytics": page_analytics}[page]()
+    {"Dashboard": page_dashboard, "Create Assessment": page_create, "Students": page_students,
+     "My Assessments": page_manage, "Analytics": page_analytics}[page]()
 
 
 def my_assessments():
@@ -649,17 +815,11 @@ def page_dashboard():
 
 
 def page_create():
-    st.subheader("📝 Create an assessment")
-    with st.expander("✨ Optional: AI question writer (OpenAI, Google Gemini or Claude)"):
-        st.caption("Choose a provider and paste its API key. The key is kept only for this session. "
-                   "You can also set OPENAI_API_KEY, GEMINI_API_KEY or ANTHROPIC_API_KEY. "
-                   "Without a key, the built-in generator is used.")
-        c1, c2 = st.columns(2)
-        prov = c1.selectbox("Provider", list(PROVIDERS), key="ai_provider")
-        c2.text_input("Model name", key="ai_model", placeholder=PROVIDERS[prov]["model"],
-                      help="Leave blank for the default. Enter any model your key can access.")
-        ss.api_key = st.text_input("API key", type="password", value=ss.get("api_key", "")).strip()
-        st.write("Status: " + (f"✅ AI enabled ({prov})" if ai_available() else "Built-in generator in use"))
+    st.subheader("Create an assessment")
+    if ai_available():
+        st.caption("AI question writing is available. Tick the box below to use it.")
+    else:
+        st.caption("The built-in question generator will be used (AI is not set up on this server).")
 
     with st.form("create_assessment"):
         c1, c2 = st.columns(2)
@@ -678,8 +838,9 @@ def page_create():
         max_warn = c2.number_input("Auto-submit after N cheating warnings (0 = never)", 0, 10, 3)
         key_mode = st.radio("Exam key", ["Auto-generate", "I will type my own"], horizontal=True)
         manual_key = st.text_input("Custom exam key (only if you chose to type your own)", placeholder="MATH-2025")
-        use_ai = st.checkbox("Use AI to write the questions", value=ai_available(), disabled=not ai_available())
-        go = st.form_submit_button("Create assessment ✅", type="primary", use_container_width=True)
+        use_ai = st.checkbox("Use AI to write the questions", value=ai_available(), disabled=not ai_available(),
+                             help="Set up by the app administrator. No key needed.")
+        go = st.form_submit_button("Create assessment ", type="primary", use_container_width=True)
 
     if not go:
         return
@@ -710,7 +871,7 @@ def page_create():
             if use_ai:
                 questions = ai_generate(text, int(n_q), types, difficulty)
                 if not questions:
-                    note = "AI generation failed (" + ss.get("ai_error", "bad response") + "); used built-in generator."
+                    note = "AI could not write the questions this time, so the built-in generator was used."
             if not questions:
                 questions = local_generate(text, int(n_q), types, difficulty)
         if not questions:
@@ -728,32 +889,85 @@ def page_create():
     st.markdown(f"<div class='keybox'>{html.escape(key)}</div>", unsafe_allow_html=True)
     if note:
         st.warning(note)
-    st.info("Next: open **📚 My Assessments** to review questions and enroll students.")
+    st.info("Next: open **My Assessments** to review questions and enroll students.")
 
 
 def page_students():
-    st.subheader("👥 Your students")
-    st.caption("Each student gets ONE personal code that works for every assessment you enroll them in.")
-    with st.form("add_students", clear_on_submit=True):
-        names = st.text_area("Add students (one name per line)", placeholder="Ada Obi\nTunde Bello")
-        if st.form_submit_button("Add & generate codes", type="primary"):
-            added = 0
-            for nm in [n.strip() for n in names.splitlines() if n.strip()]:
-                run("INSERT INTO students(teacher_id,name,code) VALUES(?,?,?)",
-                    (ss.teacher["id"], nm, new_student_code()))
-                added += 1
-            if added:
-                st.success(f"Added {added} student(s).")
-            else:
-                st.warning("Enter at least one name.")
+    st.subheader("Your students")
+    st.caption("Each student has ONE unique code that no other student can share, and can use it across multiple assessments.")
+
+    code_mode = st.radio(
+        "How should student codes be assigned?",
+        ["Automated format (e.g. Std001)", "Type codes manually"],
+        horizontal=True,
+        key="stu_code_mode"
+    )
+
+    if code_mode.startswith("Automated"):
+        fmt = st.text_input(
+            "Code format pattern",
+            value=ss.get("stu_code_fmt", "Std001"),
+            help="Example: Std001 generates Std001, Std002, Std003... Or use STU-001 or Std{n:03d}.",
+            key="stu_code_fmt"
+        )
+        with st.form("add_students_auto", clear_on_submit=True):
+            names = st.text_area("Add students (one name per line)", placeholder="Ada Obi\nTunde Bello")
+            if st.form_submit_button("Add & generate codes", type="primary"):
+                added = 0
+                for nm in [n.strip() for n in names.splitlines() if n.strip()]:
+                    code = new_student_code(fmt)
+                    run("INSERT INTO students(teacher_id,name,code) VALUES(?,?,?)",
+                        (ss.teacher["id"], nm, code))
+                    added += 1
+                if added:
+                    st.success(f"Added {added} student(s) using format `{fmt}`.")
+                else:
+                    st.warning("Enter at least one name.")
+    else:
+        with st.form("add_students_manual", clear_on_submit=True):
+            st.caption("Enter one student per line as: `Name, Code` (e.g. `Ada Obi, Std001`). Every code must be unique.")
+            entries = st.text_area("Student name and unique code (one per line)", placeholder="Ada Obi, Std001\nTunde Bello, Std002")
+            if st.form_submit_button("Add students with manual codes", type="primary"):
+                lines = [ln.strip() for ln in entries.splitlines() if ln.strip()]
+                if not lines:
+                    st.warning("Enter at least one student name and code.")
+                else:
+                    parsed, seen_in_batch, errors = [], set(), []
+                    for ln in lines:
+                        if "," not in ln:
+                            errors.append(f"Missing comma in: '{ln}' (use Name, Code).")
+                            continue
+                        nm, cd = [part.strip() for part in ln.split(",", 1)]
+                        cd_clean = re.sub(r"\s+", "", cd)
+                        if not nm or not re.fullmatch(r"[A-Za-z0-9_\-]{2,20}", cd_clean):
+                            errors.append(f"Invalid name or code in: '{ln}' (use 2-20 letters/numbers/-/_).")
+                            continue
+                        cd_upper = cd_clean.upper()
+                        if cd_upper in seen_in_batch:
+                            errors.append(f"Duplicate code '{cd_clean}' entered more than once.")
+                            continue
+                        if fetch_one("SELECT 1 FROM students WHERE UPPER(code)=?", (cd_upper,)):
+                            errors.append(f"Code '{cd_clean}' is already assigned to another student.")
+                            continue
+                        seen_in_batch.add(cd_upper)
+                        parsed.append((nm, cd_clean))
+                    if errors:
+                        for err in errors:
+                            st.error(err)
+                    else:
+                        for nm, cd_clean in parsed:
+                            run("INSERT INTO students(teacher_id,name,code) VALUES(?,?,?)",
+                                (ss.teacher["id"], nm, cd_clean))
+                        st.success(f"Added {len(parsed)} student(s) with unique codes.")
+
     df = fetch_df("SELECT s.id, s.name AS Name, s.code AS Code, "
                   "(SELECT COUNT(*) FROM enrollments e WHERE e.student_id=s.id) AS Assessments "
-                  "FROM students s WHERE s.teacher_id=? ORDER BY s.name", (ss.teacher["id"],))
+                  "FROM students s WHERE s.teacher_id=? ORDER BY s.code, s.name", (ss.teacher["id"],))
     if df.empty:
         st.info("No students yet.")
         return
     st.dataframe(df.drop(columns="id"), hide_index=True, use_container_width=True)
-    st.download_button("⬇️ Download roster (CSV)", df.drop(columns="id").to_csv(index=False), "grade_up_students.csv")
+    st.download_button("Download roster (CSV)", df.drop(columns="id").to_csv(index=False), "grade_up_students.csv")
     with st.expander("Remove a student"):
         pick = st.selectbox("Student", df["id"], format_func=lambda i: f"{df.set_index('id').loc[i, 'Name']} "
                                                                         f"({df.set_index('id').loc[i, 'Code']})")
@@ -773,12 +987,12 @@ def pick_assessment(label="Choose assessment", key="pick"):
 
 
 def page_manage():
-    st.subheader("📚 Manage assessments")
+    st.subheader("Manage assessments")
     a = pick_assessment()
     if not a:
         return
     st.markdown(f"<div class='keybox'>Exam key: {html.escape(a['exam_key'])}</div>", unsafe_allow_html=True)
-    tab_set, tab_q, tab_e = st.tabs(["⚙️ Settings", "❓ Questions", "👥 Enrolled students"])
+    tab_set, tab_q, tab_e = st.tabs(["Settings", "Questions", "Enrolled students"])
 
     with tab_set:
         with st.form(f"settings_{a['id']}"):
@@ -793,7 +1007,7 @@ def page_manage():
                 st.success("Saved.")
         st.caption(f"Created {fmt_dt(a['created_at'])} · Sources: {a['sources'] or 'none'}")
         if st.checkbox("I want to delete this assessment and all its results", key=f"delc_{a['id']}"):
-            if st.button("🗑️ Delete assessment"):
+            if st.button("Delete assessment"):
                 run("DELETE FROM assessments WHERE id=?", (a["id"],))
                 st.rerun()
 
@@ -804,7 +1018,7 @@ def page_manage():
             with st.expander(f"Q{i} · {q['qtype']} · {q['difficulty']} · {q['topic']}"):
                 st.write(q["text"])
                 for o in q["options"] if q["qtype"] == "Multiple choice" else []:
-                    st.write(("✅ " if o == q["answer"] else "▫️ ") + o)
+                    st.write(f"**{o}** (correct answer)" if o == q["answer"] else o)
                 if q["qtype"] != "Multiple choice":
                     st.write(f"**Answer:** {q['answer']}")
                 if q["explanation"]:
@@ -812,7 +1026,7 @@ def page_manage():
                 if st.button("Delete question", key=f"dq_{q['id']}"):
                     run("DELETE FROM questions WHERE id=?", (q["id"],))
                     st.rerun()
-        st.markdown("##### ➕ Add a question manually")
+        st.markdown("##### Add a question manually")
         with st.form(f"addq_{a['id']}", clear_on_submit=True):
             c1, c2, c3 = st.columns(3)
             qt = c1.selectbox("Type", QTYPES)
@@ -900,36 +1114,36 @@ def class_suggestions(df, att, pass_mark):
     strong, weak = topic[topic >= 75], topic[topic < 50]
     mid = topic[(topic >= 50) & (topic < 75)]
     if len(strong):
-        tips.append(f"✅ **Strengths:** the class is secure on {names_list(strong.index, strong)}. "
+        tips.append(f"**Strengths:** the class is secure on {names_list(strong.index, strong)}. "
                     "Use these as confident starting points or let strong students peer-tutor.")
     if len(mid):
-        tips.append(f"🟡 **Reinforce:** {names_list(mid.index, mid)} are partly understood. "
+        tips.append(f"**Reinforce:** {names_list(mid.index, mid)} are partly understood. "
                     "A short recap or mixed practice questions should lift them.")
     if len(weak):
-        tips.append(f"🔴 **Re-teach:** {names_list(weak.index, weak)} need attention. Try a different explanation, "
+        tips.append(f"**Re-teach:** {names_list(weak.index, weak)} need attention. Try a different explanation, "
                     "worked examples or a hands-on activity, then re-test.")
     avg = att.pct.mean()
     if avg < pass_mark:
-        tips.append(f"📉 The class average ({avg:.0f}%) is below the pass mark ({pass_mark}%). Consider a revision "
+        tips.append(f"The class average ({avg:.0f}%) is below the pass mark ({pass_mark}%). Consider a revision "
                     "session before moving to new content.")
     low = att[att.pct < pass_mark]
     if len(low):
-        tips.append(f"👥 **{len(low)} student(s) below the pass mark** ({', '.join(low.code)}). Offer small-group support.")
+        tips.append(f"**{len(low)} student(s) below the pass mark** ({', '.join(low.code)}). Offer small-group support.")
     d = acc(df, "difficulty")
     if "Easy" in d and "Hard" in d and d["Easy"] - d["Hard"] > 30:
-        tips.append("🧗 Big gap between Easy and Hard questions: students know the basics but struggle to apply "
+        tips.append("Big gap between Easy and Hard questions: students know the basics but struggle to apply "
                     "them. Add application and reasoning practice.")
     t = acc(df, "qtype")
     if len(t) > 1 and t.max() - t.min() > 20:
-        tips.append(f"📝 Performance is weakest on **{t.idxmin()}** questions ({t.min():.0f}% vs {t.max():.0f}% on "
+        tips.append(f"Performance is weakest on **{t.idxmin()}** questions ({t.min():.0f}% vs {t.max():.0f}% on "
                     f"{t.idxmax()}). Practise this format in class.")
     hardq = df.groupby("qid").is_correct.mean()
     n_hard = int((hardq < 0.3).sum())
     if n_hard:
-        tips.append(f"❓ {n_hard} question(s) were answered correctly by under 30% of students. Re-teach the idea "
+        tips.append(f"{n_hard} question(s) were answered correctly by under 30% of students. Re-teach the idea "
                     "or check the wording for ambiguity.")
     if (att.violations > 0).any():
-        tips.append(f"🚨 {int((att.violations > 0).sum())} student(s) triggered integrity warnings. Review them in "
+        tips.append(f"{int((att.violations > 0).sum())} student(s) triggered integrity warnings. Review them in "
                     "the table below.")
     return tips
 
@@ -941,24 +1155,24 @@ def student_suggestions(df_s, df_c, row, class_avg, pass_mark, duration_min):
     weak = cmp[(cmp.s < 50) | (cmp.s < cmp.c - 15)].sort_values("s")
     strong = cmp[cmp.s >= 80]
     if len(strong):
-        tips.append(f"✅ **Strong in:** {', '.join(strong.index)}. Praise this and consider stretch tasks.")
+        tips.append(f"**Strong in:** {', '.join(strong.index)}. Praise this and consider stretch tasks.")
     if len(weak):
-        tips.append(f"🔴 **Needs improvement in:** {names_list(weak.index, weak.s)}. Assign targeted practice and "
+        tips.append(f"**Needs improvement in:** {names_list(weak.index, weak.s)}. Assign targeted practice and "
                     "revisit the notes on these topics.")
     t = acc(df_s, "qtype")
     if len(t) > 1 and t.max() - t.min() > 25:
-        tips.append(f"📝 Does much better on {t.idxmax()} than on {t.idxmin()} questions. Practise recalling answers "
+        tips.append(f"Does much better on {t.idxmax()} than on {t.idxmin()} questions. Practise recalling answers "
                     "without options if short answer is the weak area.")
     if row.pct < pass_mark:
-        tips.append(f"📉 Below the pass mark ({row.pct:.0f}% vs {pass_mark}%). Schedule a one-to-one check-in.")
+        tips.append(f"Below the pass mark ({row.pct:.0f}% vs {pass_mark}%). Schedule a one-to-one check-in.")
     elif row.pct > class_avg + 10:
-        tips.append("🌟 Well above the class average. Offer enrichment or a peer-mentor role.")
+        tips.append("Well above the class average. Offer enrichment or a peer-mentor role.")
     mins = (row.submitted_at - row.started_at) / 60
     if mins < duration_min * 0.25 and row.pct < pass_mark:
-        tips.append("⏱️ Finished very quickly with a low score. Encourage reading questions carefully and using "
+        tips.append("Finished very quickly with a low score. Encourage reading questions carefully and using "
                     "the available time.")
     if row.violations:
-        tips.append(f"🚨 {int(row.violations)} integrity warning(s) were recorded (tab switching/focus loss).")
+        tips.append(f"{int(row.violations)} integrity warning(s) were recorded (tab switching/focus loss).")
     return tips or ["Balanced performance across topics. Keep practising mixed questions."]
 
 
@@ -969,7 +1183,7 @@ def ai_tips(summary):
 
 
 def page_analytics():
-    st.subheader("📊 Analytics")
+    st.subheader("Analytics")
     a = pick_assessment(key="an_pick")
     if not a:
         return
@@ -985,9 +1199,9 @@ def page_analytics():
                      JOIN questions q ON q.id=an.question_id
                      WHERE a.assessment_id=? AND a.submitted_at IS NOT NULL""", (a["id"],))
     enrolled = fetch_one("SELECT COUNT(*) c FROM enrollments WHERE assessment_id=?", (a["id"],))["c"]
-    view = st.radio("View", ["👥 Whole class", "🧑‍🎓 Individual student (by code)"], horizontal=True)
+    view = st.radio("View", ["Whole class", "Individual student (by code)"], horizontal=True)
 
-    if view.startswith("👥"):
+    if view == "Whole class":
         c = st.columns(5)
         c[0].metric("Submitted", f"{len(att)} / {enrolled}")
         c[1].metric("Class average", f"{att.pct.mean():.1f}%")
@@ -1000,43 +1214,43 @@ def page_analytics():
             st.markdown("##### Score distribution")
             bins = pd.cut(att.pct, [-1, 39, 49, 59, 69, 79, 89, 100],
                           labels=["<40", "40-49", "50-59", "60-69", "70-79", "80-89", "90+"])
-            st.bar_chart(bins.value_counts(sort=False).rename("Students"), color="#e5e7eb")
+            st.bar_chart(bins.value_counts(sort=False).rename("Students"), color="#00A896")
         with r:
             st.markdown("##### Accuracy by topic (%)")
-            st.bar_chart(acc(df, "topic").sort_values().rename("Accuracy %"), color="#6b7280")
+            st.bar_chart(acc(df, "topic").sort_values().rename("Accuracy %"), color="#00A896")
         l, r = st.columns(2)
         with l:
             st.markdown("##### By difficulty (%)")
-            st.bar_chart(acc(df, "difficulty").reindex([x for x in LEVELS if x in set(df.difficulty)]).rename("Accuracy %"), color="#9ca3af")
+            st.bar_chart(acc(df, "difficulty").reindex([x for x in LEVELS if x in set(df.difficulty)]).rename("Accuracy %"), color="#F5A623")
         with r:
             st.markdown("##### By question type (%)")
-            st.bar_chart(acc(df, "qtype").rename("Accuracy %"), color="#e5e7eb")
+            st.bar_chart(acc(df, "qtype").rename("Accuracy %"), color="#00A896")
 
-        st.markdown("##### 🔻 Hardest questions")
+        st.markdown("##### Hardest questions")
         hq = df.groupby(["qid", "text", "topic"]).is_correct.mean().mul(100).round(0).reset_index()
         hq = hq.sort_values("is_correct").head(5)
         hq["text"] = hq.text.str.slice(0, 110)
         st.dataframe(hq.rename(columns={"text": "Question", "topic": "Topic", "is_correct": "% correct"})
                      .drop(columns="qid"), hide_index=True, use_container_width=True)
 
-        st.markdown("##### 💡 Suggestions for the class")
+        st.markdown("##### Suggestions for the class")
         tips = class_suggestions(df, att, a["pass_mark"])
         for t in tips:
             st.markdown(f"<div class='tip'>{t}</div>", unsafe_allow_html=True)
-        if ai_available() and st.button("✨ Get AI-written suggestions"):
+        if ai_available() and st.button("Get AI-written suggestions"):
             topics = acc(df, "topic")
             summary = (f"Assessment: {a['title']}. Average {att.pct.mean():.0f}%, pass mark {a['pass_mark']}%. "
                        f"Topic accuracy: {topics.to_dict()}. Difficulty accuracy: {acc(df, 'difficulty').to_dict()}.")
             res = ai_tips(summary)
-            st.markdown(res or f"AI unavailable: {ss.get('ai_error', '')}")
+            st.markdown(res or "AI is unavailable right now. Try again later.")
 
-        st.markdown("##### 🏅 Student results")
+        st.markdown("##### Student results")
         tab = att.assign(Minutes=((att.submitted_at - att.started_at) / 60).round(1))
         tab = tab.sort_values("pct", ascending=False)[["name", "code", "pct", "Minutes", "violations", "auto_submitted"]]
         tab["auto_submitted"] = tab.auto_submitted.map({0: "", 1: "Yes"})
         st.dataframe(tab.rename(columns={"name": "Name", "code": "Code", "pct": "Score %", "violations": "Warnings",
                                          "auto_submitted": "Auto-submitted"}), hide_index=True, use_container_width=True)
-        st.download_button("⬇️ Download results (CSV)", tab.to_csv(index=False), f"{a['exam_key']}_results.csv")
+        st.download_button("Download results (CSV)", tab.to_csv(index=False), f"{a['exam_key']}_results.csv")
     else:
         code = st.selectbox("Student code", sorted(att.code), format_func=lambda c: f"{c} — "
                             f"{att.set_index('code').loc[c, 'name']}")
@@ -1050,15 +1264,15 @@ def page_analytics():
         c[3].metric("Warnings", int(row.violations))
         st.markdown("##### Topic accuracy: student vs class (%)")
         cmp = pd.DataFrame({"This student": acc(ds, "topic"), "Class average": acc(df, "topic")}).fillna(0)
-        st.bar_chart(cmp, color=["#e5e7eb", "#6b7280"])
-        st.markdown("##### 💡 Suggestions for this student")
+        st.bar_chart(cmp, color=["#00A896", "#F5A623"])
+        st.markdown("##### Suggestions for this student")
         for t in student_suggestions(ds, df, row, att.pct.mean(), a["pass_mark"], a["duration_min"]):
             st.markdown(f"<div class='tip'>{t}</div>", unsafe_allow_html=True)
-        if ai_available() and st.button("✨ Get AI-written suggestions"):
+        if ai_available() and st.button("Get AI-written suggestions"):
             summary = (f"Student scored {row.pct:.0f}% (class avg {att.pct.mean():.0f}%). Topic accuracy: "
                        f"{acc(ds, 'topic').to_dict()}. Class topic accuracy: {acc(df, 'topic').to_dict()}.")
-            st.markdown(ai_tips(summary) or f"AI unavailable: {ss.get('ai_error', '')}")
-        st.markdown("##### ❌ Questions answered incorrectly")
+            st.markdown(ai_tips(summary) or "AI is unavailable right now. Try again later.")
+        st.markdown("##### Questions answered incorrectly")
         wrong = ds[ds.is_correct == 0][["text", "topic", "response", "answer"]]
         if wrong.empty:
             st.success("Perfect score. Nothing to review!")
@@ -1074,7 +1288,7 @@ def student_portal():
     stu = ss.student
     a = fetch_one("SELECT * FROM assessments WHERE id=?", (ss.aid,))
     with st.sidebar:
-        st.markdown(f"## 🎓 Grade Up\n**{html.escape(stu['name'])}**\n\nCode: `{stu['code']}`")
+        st.markdown(f"## Grade Up\n**{html.escape(stu['name'])}**\n\nCode: `{stu['code']}`")
         if st.button("Exit", use_container_width=True):
             ss.clear()
             st.rerun()
@@ -1095,11 +1309,12 @@ def student_intro(a, stu, questions):
     <li>Copy, paste, right-click and shortcuts are disabled.</li>
     <li><b>Do not switch tabs or windows.</b> Each time you do, you get a warning that your teacher can see
     {f"; after {a['max_warnings']} warnings your exam is submitted automatically" if a['max_warnings'] else ""}.</li>
+    <li>Questions appear in a different order for each student.</li>
     <li>You have one attempt.</li></ul></div>""", unsafe_allow_html=True)
     if not questions:
         st.warning("This assessment has no questions yet.")
         return
-    if st.button("▶️ Start assessment", type="primary"):
+    if st.button("Start assessment", type="primary"):
         run("INSERT OR IGNORE INTO attempts(assessment_id,student_id,started_at) VALUES(?,?,?)",
             (a["id"], stu["id"], time.time()))
         st.rerun()
@@ -1114,7 +1329,7 @@ def timer_box(end_ts):
     h, rest = divmod(rem, 3600)
     m, s = divmod(rest, 60)
     cls = "timer low" if rem < 60 else "timer"
-    st.markdown(f"<div class='{cls}'>⏱️ {h:02d}:{m:02d}:{s:02d}</div>", unsafe_allow_html=True)
+    st.markdown(f"<div class='{cls}'>{h:02d}:{m:02d}:{s:02d}</div>", unsafe_allow_html=True)
 
 
 def finish(att, questions, auto=False):
@@ -1125,7 +1340,21 @@ def finish(att, questions, auto=False):
     st.rerun()
 
 
+def shuffled_for(att, questions):
+    """Same questions for everyone, but a different (stable) order, and MCQ options order, per student."""
+    rnd = random.Random(f"gradeup-{att['id']}-{att['student_id']}")
+    qs = [dict(q) for q in questions]
+    rnd.shuffle(qs)
+    for q in qs:
+        if q["qtype"] == "Multiple choice":
+            opts = list(q["options"])
+            rnd.shuffle(opts)
+            q["options"] = opts
+    return qs
+
+
 def student_exam(a, att, questions):
+    questions = shuffled_for(att, questions)
     end_ts = att["started_at"] + a["duration_min"] * 60
     max_w = a["max_warnings"] or 0
 
@@ -1148,7 +1377,7 @@ def student_exam(a, att, questions):
         with c2:
             st.progress(answered / len(questions), text=f"{answered} of {len(questions)} answered")
     if att["violations"]:
-        st.warning(f"⚠️ Integrity warnings so far: {att['violations']}" + (f" of {max_w}" if max_w else ""))
+        st.warning(f"Integrity warnings so far: {att['violations']}" + (f" of {max_w}" if max_w else ""))
 
     for i, q in enumerate(questions, 1):
         st.markdown(f"<div class='card'><b>Q{i}.</b> {html.escape(q['text'])}<br>"
@@ -1160,7 +1389,7 @@ def student_exam(a, att, questions):
             st.radio("Choose one", q["options"], index=None, key=key, label_visibility="collapsed")
 
     if not ss.get("confirm_submit"):
-        if st.button("✅ Submit assessment", type="primary"):
+        if st.button("Submit assessment", type="primary"):
             ss.confirm_submit = True
             st.rerun()
     else:
@@ -1176,7 +1405,7 @@ def student_exam(a, att, questions):
 def student_result(a, att, questions):
     pct = att["score"] / (att["total"] or 1) * 100
     passed = pct >= a["pass_mark"]
-    st.markdown(f"<div class='card'><h2>{'🎉 Well done!' if passed else '💪 Keep going!'}</h2>"
+    st.markdown(f"<div class='card'><h2>{'Well done!' if passed else 'Keep going!'}</h2>"
                 f"<p>You scored <b>{att['score']:.0f} / {att['total']:.0f}</b> ({pct:.0f}%). "
                 f"Pass mark: {a['pass_mark']}%.</p></div>", unsafe_allow_html=True)
     if att["auto_submitted"]:
@@ -1184,15 +1413,17 @@ def student_result(a, att, questions):
     rows = fetch("""SELECT q.id, q.text, q.topic, q.answer, q.explanation, an.response, an.is_correct
                     FROM answers an JOIN questions q ON q.id=an.question_id WHERE an.attempt_id=? ORDER BY q.id""",
                  (att["id"],))
+    pos = {q["id"]: i for i, q in enumerate(shuffled_for(att, questions))}
+    rows.sort(key=lambda r: pos.get(r["id"], 0))  # review in the order the student saw
     if rows:
         df = pd.DataFrame(rows)
         by = df.groupby("topic").is_correct.mean().mul(100).round(0)
         st.markdown("##### Your strengths by topic (%)")
-        st.bar_chart(by.rename("Correct %"), color="#6b7280")
+        st.bar_chart(by.rename("Correct %"), color="#00A896")
         st.markdown("##### Review")
         for i, r in enumerate(rows, 1):
-            icon = "✅" if r["is_correct"] else "❌"
-            with st.expander(f"{icon} Q{i} · {r['topic']}"):
+            status = "Correct" if r["is_correct"] else "Incorrect"
+            with st.expander(f"Q{i} · {status} · {r['topic']}"):
                 st.write(r["text"])
                 st.write(f"**Your answer:** {r['response'] or '(blank)'}")
                 if not r["is_correct"]:
@@ -1205,6 +1436,10 @@ def student_result(a, att, questions):
 def main():
     init_db()
     st.markdown(CSS, unsafe_allow_html=True)
+    if hasattr(st, "iframe"):  # newer Streamlit
+        st.iframe(THEME_JS, height=1)
+    else:
+        components.html(THEME_JS, height=0)
     if LOGO:
         st.logo(LOGO)
     role = ss.get("role")
